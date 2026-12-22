@@ -216,6 +216,17 @@ def main(path: str) -> None:
     p.replace("PSC_CLASS_END(ScoreServerClass)", "PSC_CLASS_END()", "PSC_CLASS_END")
     p.replace("RegisterScoreServerClassSCD(", "RegisterScoreServerClass(", "RegisterScoreServerClassSCD")
     p.replace("scriptApi->SubmitTypeLibrary();", "scriptApi->SubmitTypeLibrary(endpointId);", "SubmitTypeLibrary")
+    # Release the script class before the DLL is unloaded (Studio issue #1142).
+    p.insert_after(
+        '        scriptApi->SetCOMObjectOverride("VPinball.ScoreServer", nullptr);\n',
+        '''        if (ScoreServerClass_SCD != nullptr) {
+            UnregisterScoreServerClass([](ScriptClassDef* scd) {
+                scriptApi->UnregisterScriptClass(scd);
+            });
+        }
+''',
+        "unregister ScoreServerClass",
+    )
 
     # round_start + nvram_snapshot, in the per frame score check (not in the logger, which decodes the ball too)
     function = "void checkAndBroadcastCurrentScores() {"
