@@ -1,0 +1,196 @@
+name: PinRead r8112 native validation (v10.9.0-7468-24fe1d6c7)
+
+# Builds the two Visual Pinball X 10.8.1+ plugins the achievements use for per game tracking and live unlocks and
+# produces validation workflow artifacts only (no releases or upstream writes):
+#
+#   * score-server by superhac (https://github.com/superhac/score-server), patched for the 10.8.1 plugin API
+#     and extended by the messages round_start + nvram_snapshot (.github/vpx-plugins/patch_score_server.py)
+#   * the PinMAME plugin of VPX with superhac's "GetController" change
+#     (https://github.com/vpinball/vpinball/commit/c1ca14346fc30c1ff883a28cf15ec0197a818a94)
+#
+# The Studio server installs the newest vpx-plugins-* release whose VPX version matches the installed VPX
+# (VpxPluginInstaller). Re-run this workflow with the new VPX tag when VPX ships a new PinMAME plugin.
+# Both plugins are GPLv3+, their sources are the repositories above plus the patch scripts in .github/vpx-plugins.
+
+on:
+  push:
+    branches: [pinread-native-7468-24fe1d6-r8112]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Enable long paths for git
+        run: git config --global core.longpaths true
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Install MSYS2 build tools (as the VPX CI)
+        run: |
+          /c/msys64/usr/bin/bash.exe -l -c "pacman -S --noconfirm make diffutils nasm bison git autoconf automake libtool"
+          /c/msys64/usr/bin/bash.exe -l -c "pacman -S --noconfirm mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-libwinpthread mingw-w64-ucrt-x86_64-libiconv mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-tools"
+
+      - name: Checkout VPin Studio (patch scripts)
+        uses: actions/checkout@v6
+        with:
+          path: studio
+          sparse-checkout: .github/vpx-plugins
+
+      - name: Checkout Visual Pinball X
+        uses: actions/checkout@v6
+        with:
+          repository: vpinball/vpinball
+          ref: v10.9.0-7468-24fe1d6c7
+          path: vpinball
+
+      - name: Checkout score-server (with NVRAM maps)
+        uses: actions/checkout@v6
+        with:
+          repository: superhac/score-server
+          ref: e938efa4456e9e27e7536f91a7880af56468b2b9
+          path: vpinball/plugins/score-server
+          submodules: true
+
+      - name: Verify pinned source commits before compilation
+        run: |
+          test "$(git -C vpinball rev-parse HEAD)" = "24fe1d6c70d6855158ecd649730a15129ea54a64"
+          test "$(git -C vpinball/plugins/score-server rev-parse HEAD)" = "e938efa4456e9e27e7536f91a7880af56468b2b9"
+
+      - name: Patch score-server
+        run: python studio/.github/vpx-plugins/patch_score_server.py vpinball/plugins/score-server/score-server.cpp
+
+      - name: Patch PinMAME plugin and register score-server
+        working-directory: vpinball
+        run: python ../studio/.github/vpx-plugins/patch_pinmame_plugin.py
+
+      - name: Read VPX version
+        id: ver
+        working-directory: vpinball
+        run: |
+          MAJ=$(grep -Eo "VP_VERSION_MAJOR\s+[0-9]+" src/core/vpversion.h | grep -Eo "[0-9]+")
+          MIN=$(grep -Eo "VP_VERSION_MINOR\s+[0-9]+" src/core/vpversion.h | grep -Eo "[0-9]+")
+          REV=$(grep -Eo "VP_VERSION_REV\s+[0-9]+" src/core/vpversion.h | grep -Eo "[0-9]+")
+          echo "short=${MAJ}.${MIN}.${REV}" >> $GITHUB_OUTPUT
+          echo "VPX ${MAJ}.${MIN}.${REV}"
+
+      # VPX targets VS 2026, whose MSVC 14.52 fails on bgfx/bimg's bundled dav1d (C7780 __has_include_next).
+      # Build with VS 2022 instead. The windows-2025 label now maps to the VS 2026 only image, windows-2022 still ships VS 2022.
+      # The generator is also hardcoded in the build scripts of downloaded dependencies (libdmdutil -> libzedmd, ...),
+      # so a cmake wrapper on the PATH rewrites it for every nested cmake call.
+      - name: Use the VS 2022 generator
+        working-directory: vpinball
+        run: |
+          sed -i 's/Visual Studio 18 2026/Visual Studio 17 2022/g' platforms/windows-x64/external.sh
+          REAL_CMAKE="$(command -v cmake)"
+          SHIM_DIR="$(cygpath -u "$RUNNER_TEMP")/cmake-shim"
+          mkdir -p "$SHIM_DIR"
+          cat > "$SHIM_DIR/cmake" <<EOF
+          #!/bin/bash
+          args=()
+          for a in "\$@"; do args+=("\${a//Visual Studio 18 2026/Visual Studio 17 2022}"); done
+          exec "${REAL_CMAKE}" "\${args[@]}"
+          EOF
+          chmod +x "$SHIM_DIR/cmake"
+          cygpath -w "$SHIM_DIR" >> "$GITHUB_PATH"
+          echo "real cmake: ${REAL_CMAKE}"
+          "$SHIM_DIR/cmake" --version
+
+      - name: Restore third-party cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: vpinball/external
+          key: vpx-plugins-external-vs2022-${{ hashFiles('vpinball/platforms/config.sh', 'vpinball/platforms/windows-x64/external.sh') }}
+
+      - name: Build third-party libraries
+        working-directory: vpinball
+        run: BUILD_TYPE=Release ./platforms/windows-x64/external.sh
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Save third-party cache
+        uses: actions/cache/save@v4
+        with:
+          path: vpinball/external
+          key: vpx-plugins-external-vs2022-${{ hashFiles('vpinball/platforms/config.sh', 'vpinball/platforms/windows-x64/external.sh') }}
+
+      - name: Build plugins
+        working-directory: vpinball
+        run: |
+          cmake -DRENDERER=BGFX -DPLATFORM=windows -DARCH=x64 -G "Visual Studio 17 2022" -A x64 -B build
+          cmake --build build --config Release --target PinMAMEPlugin ScoreServerPlugin --parallel
+
+      - name: Package
+        id: pkg
+        run: |
+          set -e
+          OUT=out/package
+          mkdir -p "$OUT/score-server" "$OUT/pinmame"
+          PL=vpinball/build/Release/plugins
+          ls "$PL"
+          cp "$PL/score-server/plugin-score-server64.dll" "$OUT/score-server/"
+          cp "$PL/score-server/plugin.cfg" "$OUT/score-server/"
+          cp -r "$PL/score-server/nvram-maps" "$OUT/score-server/"
+          rm -rf "$OUT/score-server/nvram-maps/.git" "$OUT/score-server/nvram-maps/.gitattributes" "$OUT/score-server/nvram-maps/.github"
+          cp "$PL/pinmame/plugin-pinmame64.dll" "$OUT/pinmame/"
+          SS_SHA=$(git -C vpinball/plugins/score-server rev-parse HEAD)
+          VPX_SHA=$(git -C vpinball rev-parse HEAD)
+          PM_HASH=$(sha256sum "$OUT/pinmame/plugin-pinmame64.dll" | cut -d' ' -f1)
+          SS_HASH=$(sha256sum "$OUT/score-server/plugin-score-server64.dll" | cut -d' ' -f1)
+          test "$VPX_SHA" = "24fe1d6c70d6855158ecd649730a15129ea54a64"
+          test "$SS_SHA" = "e938efa4456e9e27e7536f91a7880af56468b2b9"
+          # The private pilot selects a local package for the exact VPX build only.
+          VPX_BUILD=$(echo "v10.9.0-7468-24fe1d6c7" | sed -nE 's/^v?[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)-.*/\1/p')
+          if [ -z "$VPX_BUILD" ]; then echo "vpx_ref must be a release tag like v10.8.1-5436-af26b2d93"; exit 1; fi
+          TAG="vpx-plugins-pinread-${{ steps.ver.outputs.short }}.${VPX_BUILD}"
+          CFG_HASH=$(sha256sum "$OUT/score-server/plugin.cfg" | cut -d' ' -f1)
+          PINMAME_SHA=$(sed -nE 's/^PINMAME_SHA=([0-9a-f]{40})$/\1/p' vpinball/platforms/config.sh)
+          test "${#PINMAME_SHA}" = 40
+          cat > "$OUT/README.txt" <<EOF
+          VPX plugins for the VPin Studio achievements (installed by the VPin Studio server).
+
+          score-server  superhac, https://github.com/superhac/score-server (commit ${SS_SHA}), GPLv3+
+          pinmame       Visual Pinball X, https://github.com/vpinball/vpinball (commit ${VPX_SHA}), GPLv3+
+                        with https://github.com/vpinball/vpinball/commit/c1ca14346fc30c1ff883a28cf15ec0197a818a94
+
+          Patches and build: https://github.com/${{ github.repository }}/tree/${{ github.sha }}/.github/vpx-plugins
+          EOF
+          cat > out/vpx-plugins-manifest.json <<EOF
+          {
+            "tag": "${TAG}",
+            "vpx_version": "${{ steps.ver.outputs.short }}",
+            "vpx_build": "${VPX_BUILD}",
+            "vpx_ref": "v10.9.0-7468-24fe1d6c7",
+            "vpx_commit": "${VPX_SHA}",
+            "score_server_commit": "${SS_SHA}",
+            "pinread_schema": "1",
+            "pinread_fix": "r8111-issue-1142-unregister",
+            "pinmame_commit": "${PINMAME_SHA}",
+            "pinmame_patch": "c1ca14346fc30c1ff883a28cf15ec0197a818a94",
+            "files": {
+              "pinmame/plugin-pinmame64.dll": "${PM_HASH}",
+              "score-server/plugin-score-server64.dll": "${SS_HASH}",
+              "score-server/plugin.cfg": "${CFG_HASH}"
+            }
+          }
+          EOF
+          cp out/vpx-plugins-manifest.json "$OUT/manifest.json"
+          (cd "$OUT" && 7z a -r ../vpx-plugins-win64.zip .)
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+          cat out/vpx-plugins-manifest.json
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vpx-plugins-win64
+          path: |
+            out/vpx-plugins-win64.zip
+            out/vpx-plugins-manifest.json
+
